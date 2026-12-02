@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AniScript Lite (ScriptCat)
 // @namespace    SaosOne
-// @version      0.2.5
+// @version      0.2.6
 // @description  Schlanke Comfort-Version für Aniworld+VOE: Autoplay, Intro-Skip, Auto-nächste-Episode, Skip-Hotkeys (X/C/V/B), Episoden-Fortschritt + Switch & Settings-Panel. Ohne externe Libraries, läuft in ScriptCat.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -161,39 +161,53 @@
         GM_setValue(WATCH_KEY, JSON.stringify(obj));
       } catch {}
     }
+    // ── Aniworld-Selektoren (Layout seit Dez 2026). Ändert Aniworld sein
+    //    HTML wieder, NUR hier anpassen. ──
+    const SEL = {
+      iframe: "#player-iframe",
+      // Episoden-Links in der Staffel/Episoden-Nav (gibt's mehrfach: mobil+desktop)
+      episodeLinks: 'ul.list-items-nav a[href*="/episode-"]',
+      current: "is-current",
+      // Leiste über dem Player: <a prev> <div titel> <a next> – next geht
+      // auch über Staffelgrenzen hinweg
+      topBar: "div.border-radius-top-1",
+      nextLink: ":scope > div ~ a",
+    };
+    const episodeLinks = () => [...document.querySelectorAll(SEL.episodeLinks)];
+    const topBar = () =>
+      document
+        .querySelector(SEL.iframe)
+        ?.closest("section")
+        ?.querySelector(SEL.topBar);
+
+    // Episode-Key = URL-Pfad (/anime/<serie>/staffel-N/episode-M). Aniworld
+    // hat keine data-episode-id mehr.
     // Färbt einen Episode-Link als Gradient (Farbe bis pct%, Rest transparent)
-    function colorLink(episodeId, pct) {
-      const link = document.querySelector(`a[data-episode-id="${episodeId}"]`);
-      if (!link) return;
-      if (pct <= 0) {
-        link.style.background = "";
-        return;
-      }
+    function colorLink(key, pct) {
       const p = Math.round(pct * 100);
-      link.style.background = `linear-gradient(to right, ${HIGHLIGHT_COLOR} ${p}%, transparent ${p}%)`;
+      episodeLinks()
+        .filter((a) => a.pathname === key)
+        .forEach((a) => {
+          a.style.background =
+            pct > 0
+              ? `linear-gradient(to right, ${HIGHLIGHT_COLOR} ${p}%, transparent ${p}%)`
+              : "";
+        });
     }
     // Alle gespeicherten Fortschritte auf die aktuell sichtbaren Links anwenden
     function applyAllProgress() {
       const data = getProgress();
-      for (const [id, pct] of Object.entries(data)) colorLink(id, pct);
+      for (const [key, pct] of Object.entries(data)) colorLink(key, pct);
     }
     // Reset: alles löschen und entfärben
     function resetProgress() {
       saveProgress({});
-      document
-        .querySelectorAll("a[data-episode-id]")
-        .forEach((a) => (a.style.background = ""));
+      episodeLinks().forEach((a) => (a.style.background = ""));
       devLog("Watch-Progress zurückgesetzt");
     }
-    // Die episodeId der aktuell geöffneten Folge aus dem Aniworld-DOM lesen
+    // Key der aktuell geöffneten Folge (pushState hält die URL aktuell)
     function currentEpisodeId() {
-      // aktive Episode im Nav, sonst der Titel-Container mit data-episode-id
-      return (
-        document.querySelector("div#stream a.active[data-episode-id]")?.dataset
-          .episodeId ||
-        document.querySelector("[data-episode-id]")?.dataset.episodeId ||
-        null
-      );
+      return /\/episode-\d+$/.test(location.pathname) ? location.pathname : null;
     }
 
     applyAllProgress(); // beim Laden sofort einfärben
@@ -243,9 +257,8 @@
     let theaterSaved = null; // Original-Styles zum Wiederherstellen
 
     function applyTheater(on) {
-      const iframe = document.querySelector("div.inSiteWebStream iframe");
-      const container =
-        iframe?.closest("div.inSiteWebStream") || iframe?.parentElement;
+      const iframe = document.querySelector(SEL.iframe);
+      const container = iframe?.parentElement; // div.player-wrap
       if (!iframe || !container) return false;
 
       if (on && !theaterOn) {
@@ -296,6 +309,33 @@
       }
     }
 
+    // ── Aniworld-Gate (seit Dez 2026) ──
+    // Vor jeder Folge lädt der iframe erst /r?t=…, das öffnet im Top-Frame das
+    // Modal "Video wird vorbereitet" (#playerPrepareModal) mit Cloudflare-
+    // Turnstile + Button "Weiter". Turnstile löst sich meist von selbst –
+    // sobald das Token im Formular steht, klicken wir "Weiter". Will Turnstile
+    // eine echte Eingabe, bleibt das Modal einfach offen (selber klicken).
+    // Modal über den Theater-Modus heben, sonst liegt es unsichtbar dahinter.
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      "<style>#playerPrepareModal{z-index:2147483600!important}.modal-backdrop{z-index:2147483500!important}</style>",
+    );
+    setInterval(() => {
+      if (!CONFIG.autoPlay) return;
+      const modal = document.getElementById("playerPrepareModal");
+      const form = document.getElementById("player-prepare-form");
+      if (!modal?.classList.contains("show") || !form) return;
+      const token = form.querySelector('input[name="cf-turnstile-response"]')?.value;
+      if (!token || form.dataset.aniSubmitted === token) return;
+      // Altcha (alternatives Gate) nur, wenn es angezeigt wird
+      const altcha = document.getElementById("player-prepare-altcha");
+      if (altcha && altcha.style.display !== "none" &&
+          !form.querySelector('input[name="altcha"]')?.value) return;
+      form.dataset.aniSubmitted = token; // pro Token nur einmal
+      devLog("Gate: Turnstile ok → Weiter");
+      form.querySelector('button[type="submit"]')?.click();
+    }, 500);
+
     // "Nächste Folge": vom iframe angefordert (Video zu Ende). Läuft im
     // Top-Frame, weil nur hier die Episoden-Navigation im DOM liegt.
     //
@@ -305,36 +345,16 @@
     // ihrem HTML und tauschen nur die src unseres iframes. Das iframe-
     // ELEMENT bleibt im DOM → ein aktiver Fullscreen darauf überlebt.
     //
-    // ACHTUNG: Selektoren hängen am ALTEN Aniworld-Layout (div#stream…,
-    // div.inSiteWebStream iframe). Ändert Aniworld sein HTML, hier anpassen.
-    // YAGNI: keine Multi-Layout-Erkennung wie im großen AniScript.
+    // Selektoren: siehe SEL oben.
     async function goToNextEpisode() {
+      const nextHref = topBar()?.querySelector(SEL.nextLink)?.href;
+      if (!nextHref) {
+        devLog("letzte Episode erreicht / keine Nav gefunden");
+        return;
+      }
       try {
-        const navContainer = document.querySelector(
-          "div#stream.hosterSiteDirectNav",
-        );
-        if (!navContainer) {
-          devLog("⚠ keine Navigation gefunden");
-          return;
-        }
-        const uls = navContainer.querySelectorAll("ul");
-        const episodesUl = uls[uls.length - 1];
-        const links = [...episodesUl.querySelectorAll("a")];
-        const activeIdx = links.findIndex((a) =>
-          a.classList.contains("active"),
-        );
-        if (activeIdx < 0 || activeIdx >= links.length - 1) {
-          devLog("letzte Episode erreicht");
-          return;
-        }
-
-        const nextHref = links[activeIdx + 1].href;
-        const iframe = document.querySelector("div.inSiteWebStream iframe");
-        if (!iframe) {
-          devLog("kein Player-iframe → harter Fallback");
-          location.href = nextHref;
-          return;
-        }
+        const iframe = document.querySelector(SEL.iframe);
+        if (!iframe) throw new Error("kein Player-iframe");
 
         devLog("lade nächste Folge (smooth): " + nextHref);
         // Nächste Aniworld-Seite holen und die Player-iframe-URL rausziehen
@@ -342,41 +362,29 @@
           await fetch(nextHref, { credentials: "include" })
         ).text();
         const doc = new DOMParser().parseFromString(html, "text/html");
-        const nextSrc = doc
-          .querySelector("div.inSiteWebStream iframe")
-          ?.getAttribute("src");
-        if (!nextSrc) {
-          devLog("keine iframe-src gefunden → harter Fallback");
-          location.href = nextHref;
-          return;
-        }
+        const nextSrc = doc.querySelector(SEL.iframe)?.getAttribute("src");
+        if (!nextSrc) throw new Error("keine iframe-src gefunden");
 
-        // Nur den iframe umladen → Fullscreen bleibt erhalten
-        iframe.src = nextSrc.startsWith("http")
-          ? nextSrc
-          : new URL(nextSrc, location.origin).href;
+        // Nur den iframe umladen → Theater-Modus bleibt erhalten
+        iframe.src = new URL(nextSrc, location.origin).href;
 
-        // URL + aktive Episode im DOM nachziehen (ohne Reload)
+        // URL, Titel, Prev/Next-Leiste und aktive Episode nachziehen (ohne
+        // Reload) – sonst zeigt "next" beim nächsten Mal auf dieselbe Folge.
         history.pushState({}, "", nextHref);
-        links.forEach((a) => a.classList.remove("active"));
-        links[activeIdx + 1].classList.add("active");
+        document.title = doc.title;
+        const newBar = doc
+          .querySelector(SEL.iframe)
+          .closest("section")
+          ?.querySelector(SEL.topBar);
+        if (newBar) topBar()?.replaceWith(document.importNode(newBar, true));
+        const path = new URL(nextHref).pathname;
+        episodeLinks().forEach((a) =>
+          a.classList.toggle(SEL.current, a.pathname === path),
+        );
       } catch (e) {
-        devLog(
-          "Smooth-Navigation fehlgeschlagen, harter Fallback: " +
-            (e && e.message),
-        );
         // Wenn irgendwas schiefgeht: lieber hart neu laden als hängen bleiben
-        const navContainer = document.querySelector(
-          "div#stream.hosterSiteDirectNav",
-        );
-        const links = navContainer
-          ? [...navContainer.querySelectorAll("ul:last-child a")]
-          : [];
-        const activeIdx = links.findIndex((a) =>
-          a.classList.contains("active"),
-        );
-        if (activeIdx >= 0 && activeIdx < links.length - 1)
-          location.href = links[activeIdx + 1].href;
+        devLog("Smooth-Navigation fehlgeschlagen → harter Fallback: " + e.message);
+        location.href = nextHref;
       }
     }
     return;
