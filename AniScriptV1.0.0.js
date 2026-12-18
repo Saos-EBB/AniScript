@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AniScript Lite (ScriptCat)
 // @namespace    SaosOne
-// @version      0.2.6
+// @version      0.2.7
 // @description  Schlanke Comfort-Version für Aniworld+VOE: Autoplay, Intro-Skip, Auto-nächste-Episode, Skip-Hotkeys (X/C/V/B), Episoden-Fortschritt + Switch & Settings-Panel. Ohne externe Libraries, läuft in ScriptCat.
 // @match        *://*/*
 // @grant        GM_getValue
@@ -241,54 +241,51 @@
       }
     });
 
-    // ── "Fullscreen" als CSS-THEATER-MODUS (Fake Fullscreen) ──
-    // Bewusst KEINE echte Fullscreen-API. Gründe (hart erkämpfte Learnings):
-    //  - Echter FS auf dem iframe stirbt beim src-Wechsel zur nächsten Folge
-    //    (cross-origin Navigation ersetzt das iframe-Dokument).
-    //  - Echter FS auf dem Container macht Layout-Chaos, weil Aniworlds
-    //    iframe fest ~410×500px ist (Briefmarken-Video im schwarzen Screen).
-    //  - Re-Fullscreen nach Wechsel scheitert an der User-Gesten-Pflicht.
-    // CSS-Theater umgeht ALLES davon: Container fixed über den Viewport,
-    // iframe auf 100%. Kein API-State, den der Browser beenden könnte →
-    // der Folgen-Wechsel kann den Modus prinzipbedingt nicht rauswerfen.
-    // Für echtes OS-Vollbild zusätzlich F11 (Browser-Chrome-FS, hängt nicht
-    // an Elementen und überlebt iframe-Wechsel ebenfalls).
+    // ── Theater-Modus (CSS) + echtes Browser-Vollbild ──
+    // CSS-Theater: Container fixed über den Viewport, iframe auf 100%. Überlebt
+    // den iframe-src-Wechsel (kein API-State am iframe).
+    //
+    // BUGFIX 0.2.7: Der Container hat Bootstraps Klasse .position-relative
+    // (= position:relative !important). Inline position:fixed OHNE !important
+    // verliert dagegen → Container blieb im Seitenfluss und füllte nicht aus.
+    // Deshalb jetzt CSS-Klasse mit !important. Gemessen am Live-DOM (Dez 2026).
+    //
+    // Vollbild (statt F11): requestFullscreen auf <html>, NICHT aufs iframe.
+    // Liegt damit am Top-Dokument → überlebt den iframe-src-Wechsel.
+    // User-Geste: Der F-Druck passiert im iframe, Chrome/Brave geben die
+    // Aktivierung an den Top-Frame weiter → der Aufruf im message-Handler ist
+    // erlaubt. Nach Reload gibt's keine Geste → dann nur Theater (wie bisher).
+    document.head.insertAdjacentHTML(
+      "beforeend",
+      "<style>" +
+        ".ani-theater{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;z-index:2147483000!important;background:#000!important;margin:0!important;padding:0!important}" +
+        ".ani-theater>iframe{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;border:0!important}" +
+        "html.ani-theater-on,html.ani-theater-on body{overflow:hidden!important}" +
+        "</style>",
+    );
     let theaterOn = false;
-    let theaterSaved = null; // Original-Styles zum Wiederherstellen
 
     function applyTheater(on) {
-      const iframe = document.querySelector(SEL.iframe);
-      const container = iframe?.parentElement; // div.player-wrap
-      if (!iframe || !container) return false;
-
-      if (on && !theaterOn) {
-        theaterSaved = {
-          c: container.getAttribute("style") || "",
-          i: iframe.getAttribute("style") || "",
-          bodyOverflow: document.body.style.overflow,
-        };
-        container.style.cssText +=
-          ";position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483000;background:#000;margin:0;padding:0";
-        iframe.style.cssText +=
-          ";position:absolute;inset:0;width:100vw;height:100vh;border:0";
-        document.body.style.overflow = "hidden";
-        theaterOn = true;
-        devLog("Theater-Modus AN");
-      } else if (!on && theaterOn) {
-        container.setAttribute("style", theaterSaved?.c || "");
-        iframe.setAttribute("style", theaterSaved?.i || "");
-        document.body.style.overflow = theaterSaved?.bodyOverflow || "";
-        theaterOn = false;
-        devLog("Theater-Modus AUS");
-      }
+      const container = document.querySelector(SEL.iframe)?.parentElement; // div.player-wrap
+      if (!container) return false;
+      container.classList.toggle("ani-theater", on);
+      document.documentElement.classList.toggle("ani-theater-on", on);
+      theaterOn = on;
+      devLog("Theater-Modus " + (on ? "AN" : "AUS"));
       return true;
     }
 
     function toggleIframeFullscreen() {
       const next = !theaterOn;
       applyTheater(next);
-      // Zustand MERKEN → überlebt jeden Reload/Folgen-Wechsel. Beim nächsten
-      // Seitenladen wird der Modus unten automatisch wiederhergestellt.
+      if (next && !document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch((e) =>
+          devLog("Vollbild abgelehnt: " + e.message),
+        );
+      } else if (!next && document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      // Zustand MERKEN → überlebt jeden Reload/Folgen-Wechsel.
       saveConfig("theaterMode", next);
     }
 
